@@ -57,6 +57,9 @@ public interface Db {
       @Param("password") String password,
       @Param("role") String role);
 
+  @Select("SELECT EXISTS(SELECT 1 FROM merchant_stores WHERE store_id=#{id})")
+  boolean hasStoreMerchant(long id);
+
   @Insert("INSERT IGNORE INTO merchant_stores(user_id,store_id) VALUES(#{userId},#{storeId})")
   void bindMerchantStore(@Param("userId") long userId, @Param("storeId") long storeId);
 
@@ -83,8 +86,8 @@ public interface Db {
   void createCart(long id);
 
   @Insert(
-      "INSERT INTO addresses(user_id,label,recipient,detail) VALUES(#{id},'家','演示用户','春日路 28 号 ·"
-          + " 一层前台（模拟地址）')")
+      "INSERT INTO addresses(user_id,is_default,label,recipient,detail) VALUES(#{id},TRUE,'家','小禾','春日路 28 号 ·"
+          + " 一层前台')")
   void createAddress(long id);
 
   @Insert("INSERT INTO wallet_accounts VALUES(#{id},50000)")
@@ -110,11 +113,47 @@ public interface Db {
   @Delete("DELETE FROM sessions WHERE user_id=#{id}")
   void deleteUserSessions(long id);
 
-  @Select("SELECT id,label,recipient,detail FROM addresses WHERE user_id=#{userId} ORDER BY id")
+  @Select("SELECT id,label,recipient,detail,is_default FROM addresses WHERE user_id=#{userId} AND deleted=FALSE ORDER BY is_default DESC,id")
   List<Map<String, Object>> addresses(long userId);
 
-  @Select("SELECT id,label,recipient,detail FROM addresses WHERE user_id=#{userId} AND id=#{id}")
+  @Select("SELECT id,label,recipient,detail FROM addresses WHERE user_id=#{userId} AND id=#{id} AND deleted=FALSE")
   Map<String, Object> address(@Param("userId") long userId, @Param("id") long id);
+
+  @Select("SELECT COUNT(*) FROM addresses WHERE user_id=#{user} AND deleted=FALSE")
+  int countActiveAddresses(long user);
+
+  @Update("UPDATE addresses SET is_default=FALSE WHERE user_id=#{user} AND is_default=TRUE")
+  void clearDefaultAddress(long user);
+
+  @Insert("INSERT INTO addresses(user_id,label,recipient,detail,is_default) VALUES(#{user},#{label},#{recipient},#{detail},#{isDefault})")
+  @Options(useGeneratedKeys = true, keyProperty = "id")
+  void insertAddress(Map<String, Object> row);
+
+  @Update("UPDATE addresses SET label=#{label},recipient=#{recipient},detail=#{detail},is_default=#{isDefault} WHERE user_id=#{user} AND id=#{id} AND deleted=FALSE")
+  void updateAddress(Map<String, Object> row);
+
+  @Update("UPDATE addresses SET deleted=TRUE,is_default=FALSE WHERE user_id=#{user} AND id=#{id} AND deleted=FALSE")
+  void softDeleteAddress(@Param("user") long user, @Param("id") long id);
+
+  @Update("UPDATE addresses SET is_default=TRUE WHERE user_id=#{user} AND deleted=FALSE ORDER BY id LIMIT 1")
+  void promoteFirstAddressDefault(long user);
+
+  @Update("UPDATE addresses SET is_default=TRUE WHERE user_id=#{user} AND deleted=FALSE AND id!=#{excluded} ORDER BY id LIMIT 1")
+  void promoteAnotherDefault(@Param("user") long user, @Param("excluded") long excluded);
+
+  @Select("SELECT store_id, COUNT(*) AS sales FROM orders WHERE payment_state='PAID' AND paid_at >= UTC_TIMESTAMP(6) - INTERVAL 30 DAY GROUP BY store_id")
+  List<Map<String,Object>> storeSales();
+
+  @Select("""
+      <script>
+      SELECT s.product_id, SUM(r.quantity) AS sales FROM orders o
+      JOIN stock_reservations r ON r.order_id=o.id JOIN skus s ON s.id=r.sku_id
+      WHERE o.payment_state='PAID' AND o.paid_at >= UTC_TIMESTAMP(6) - INTERVAL 30 DAY
+      <if test="storeId != null">AND o.store_id=#{storeId}</if>
+      GROUP BY s.product_id
+      </script>
+      """)
+  List<Map<String,Object>> productSales(@Param("storeId") Long storeId);
 
   @Select("SELECT * FROM stores ORDER BY id")
   List<Map<String, Object>> stores();
@@ -129,13 +168,15 @@ public interface Db {
   Map<String, Object> checkoutStore(long id);
 
   @Update(
-      "UPDATE stores SET delivery_mode=#{mode},pickup_point=#{point},version=version+1 WHERE"
+      "UPDATE stores SET fulfillment_mode='MERCHANT',delivery_mode='RIDER',pickup_point=#{point},version=version+1 WHERE"
           + " id=#{id}")
-  void deliverySettings(
-      @Param("id") long id, @Param("mode") String mode, @Param("point") String point);
+  void deliverySettings(@Param("id") long id, @Param("point") String point);
 
   @Select("SELECT EXISTS(SELECT 1 FROM rider_profiles WHERE user_id=#{id})")
   boolean isRider(long id);
+
+  @Insert("INSERT INTO rider_profiles(user_id) VALUES(#{userId})")
+  void insertRiderProfile(long userId);
 
   @Insert("INSERT INTO delivery_tasks(id,order_id) VALUES(#{id},#{order})")
   void createDeliveryTask(@Param("id") String id, @Param("order") String order);
@@ -153,16 +194,13 @@ public interface Db {
       @Param("after") String after,
       @Param("note") String note);
 
-  @Select("SELECT fulfillment_mode FROM stores WHERE id=#{id}")
-  String storeFulfillmentMode(long id);
-
   @Update(
       "UPDATE stores SET name=#{name},category=#{category},description=#{description},"
-          + "is_open=#{open},delivery_fee=#{deliveryFee},packaging_fee=#{packagingFee},"
+          + "is_open=#{open},auto_accept=#{autoAccept},delivery_fee=#{deliveryFee},packaging_fee=#{packagingFee},"
           + "min_spend=#{minSpend},discount_threshold=#{discountThreshold},"
-          + "discount_amount=#{discountAmount},eta_minutes=#{etaMinutes},"
-          + "delivery_mode=IF(#{fulfillmentMode}='SIMULATED','SIMULATED',delivery_mode),"
-          + "fulfillment_mode=#{fulfillmentMode},version=version+1 WHERE id=#{id}")
+          + "discount_amount=#{discountAmount},eta_minutes=#{etaMinutes},image=COALESCE(#{image},image),"
+          + "pickup_point=COALESCE(NULLIF(TRIM(pickup_point),''),DEFAULT(pickup_point)),"
+          + "delivery_mode='RIDER',fulfillment_mode='MERCHANT',version=version+1 WHERE id=#{id}")
   void updateStore(Map<String, Object> values);
 
   @Select("SELECT * FROM products WHERE id=#{id} FOR UPDATE")
@@ -222,8 +260,27 @@ public interface Db {
           + " task_picked_up,t.delivered_at task_delivered,t.issue_note FROM orders o LEFT JOIN"
           + " delivery_tasks t ON t.order_id=o.id ";
 
-  @Select(ORDER_VIEW + "WHERE o.store_id=#{storeId} ORDER BY o.created_at DESC LIMIT 100")
-  List<Map<String, Object>> storeOrders(long storeId);
+  @Select("<script>" + ORDER_VIEW + """
+      WHERE o.store_id=#{storeId}
+      <choose>
+        <when test="status == 'PENDING_ACCEPT'">
+          AND o.payment_state='PAID' AND o.fulfillment_state='NOT_STARTED'
+          ORDER BY o.paid_at, o.id
+        </when>
+        <when test="status == 'ACTIVE'">
+          AND o.payment_state='PAID' AND o.fulfillment_state IN ('ACCEPTED','PREPARING','READY_FOR_PICKUP','DELIVERING')
+          ORDER BY o.paid_at, o.id
+        </when>
+        <when test="status == 'COMPLETED'">
+          AND (o.fulfillment_state='COMPLETED' OR o.payment_state IN ('CLOSED','REFUNDED'))
+          ORDER BY o.created_at DESC, o.id
+        </when>
+        <otherwise>ORDER BY o.created_at DESC, o.id</otherwise>
+      </choose>
+      LIMIT 100
+      </script>
+      """)
+  List<Map<String, Object>> storeOrders(@Param("storeId") long storeId, @Param("status") String status);
 
   @Select(
       "SELECT COUNT(CASE WHEN payment_state='PAID' AND fulfillment_state='NOT_STARTED' THEN 1 END)"
@@ -234,17 +291,60 @@ public interface Db {
           + " store_id=#{storeId}")
   Map<String, Object> storeOrderStats(long storeId);
 
-  @Update(
-      "UPDATE orders SET next_run_at=NULL WHERE store_id=#{storeId} AND delivery_mode='SIMULATED'"
-          + " AND payment_state='PAID' AND fulfillment_state"
-          + " IN('NOT_STARTED','ACCEPTED','PREPARING')")
-  void pauseStoreAutoFulfillment(long storeId);
+  @Select("""
+      SELECT DATE_FORMAT(DATE_ADD(paid_at, INTERVAL 8 HOUR), '%Y-%m-%d') AS day_key,
+             COUNT(*) AS paid_orders,
+             COALESCE(SUM(total_amount), 0) AS paid_revenue
+      FROM orders
+      WHERE store_id=#{storeId}
+        AND payment_state='PAID'
+        AND paid_at>=#{sinceUtc}
+      GROUP BY day_key
+      ORDER BY day_key ASC
+      """)
+  List<Map<String, Object>> storeDailyTrend(
+      @Param("storeId") long storeId, @Param("sinceUtc") java.time.LocalDateTime sinceUtc);
 
-  @Update(
-      "UPDATE orders SET next_run_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL #{delay} SECOND) WHERE"
-          + " store_id=#{storeId} AND delivery_mode='SIMULATED' AND payment_state='PAID' AND"
-          + " fulfillment_state IN('NOT_STARTED','ACCEPTED','PREPARING') AND next_run_at IS NULL")
-  void resumeStoreAutoFulfillment(@Param("storeId") long storeId, @Param("delay") int delay);
+  @Select("""
+      SELECT COUNT(CASE WHEN o.payment_state='PAID' AND o.fulfillment_state='NOT_STARTED' THEN 1 END) pending_accept,
+             COUNT(CASE WHEN o.payment_state='PAID' AND o.fulfillment_state IN('ACCEPTED','PREPARING') THEN 1 END) preparing,
+             COUNT(CASE WHEN o.payment_state='PAID' AND o.fulfillment_state='READY_FOR_PICKUP' THEN 1 END) ready_for_pickup,
+             COUNT(CASE WHEN o.payment_state='PAID' AND o.fulfillment_state='DELIVERING' THEN 1 END) delivering,
+             COUNT(CASE WHEN o.payment_state='PAID' AND t.issue_note IS NOT NULL THEN 1 END) open_issues,
+             COUNT(CASE WHEN o.payment_state='PAID' AND o.paid_at>=#{todayStartUtc} THEN 1 END) today_orders,
+             COALESCE(SUM(CASE WHEN o.payment_state='PAID' AND o.paid_at>=#{todayStartUtc} THEN o.total_amount ELSE 0 END),0) today_revenue
+      FROM orders o
+      LEFT JOIN delivery_tasks t ON t.order_id=o.id
+      WHERE o.store_id=#{storeId}
+      """)
+  Map<String, Object> storeStatusBreakdown(
+      @Param("storeId") long storeId,
+      @Param("todayStartUtc") java.time.LocalDateTime todayStartUtc);
+
+  @Select("""
+      SELECT p.id, p.name, p.image, p.category, p.active,
+             COALESCE(MIN(CASE WHEN s.sellable=TRUE THEN s.price END), MIN(s.price), 0) AS min_price,
+             COALESCE(SUM(CASE WHEN s.sellable=TRUE THEN GREATEST(i.on_hand-i.reserved,0) ELSE 0 END), 0) AS total_available,
+             COALESCE(sales.qty, 0) AS sales_30d
+      FROM products p
+      JOIN skus s ON s.product_id=p.id
+      JOIN inventory i ON i.sku_id=s.id
+      LEFT JOIN (
+        SELECT s2.product_id, COALESCE(SUM(r.quantity), 0) AS qty
+        FROM orders o
+        JOIN stock_reservations r ON r.order_id=o.id
+        JOIN skus s2 ON s2.id=r.sku_id
+        WHERE o.store_id=#{storeId}
+          AND o.payment_state='PAID'
+          AND o.paid_at>=DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 30 DAY)
+        GROUP BY s2.product_id
+      ) sales ON sales.product_id=p.id
+      WHERE p.store_id=#{storeId} AND p.active=TRUE
+      GROUP BY p.id, p.name, p.image, p.category, p.active, sales.qty
+      ORDER BY sales_30d DESC, p.id ASC
+      LIMIT 6
+      """)
+  List<Map<String, Object>> storeTopProducts(long storeId);
 
   @Insert(
       "INSERT INTO merchant_audit_logs(user_id,store_id,action,target_type,target_id,summary)"
@@ -363,13 +463,13 @@ public interface Db {
   @Select("SELECT * FROM quotes WHERE id=#{id} AND user_id=#{userId} FOR UPDATE")
   Map<String, Object> lockQuote(@Param("userId") long userId, @Param("id") String id);
 
-  @Select("SELECT * FROM orders WHERE quote_id=#{id} AND user_id=#{userId}")
+  @Select(ORDER_VIEW + "WHERE o.quote_id=#{id} AND o.user_id=#{userId}")
   Map<String, Object> orderByQuote(@Param("userId") long userId, @Param("id") String id);
 
   @Insert(
       "INSERT INTO"
           + " orders(id,user_id,store_id,quote_id,payment_state,fulfillment_state,total_amount,snapshot,coupon_id,delivery_mode,pickup_point_snapshot,expires_at)"
-          + " VALUES(#{id},#{userId},#{storeId},#{quoteId},'PENDING','NOT_STARTED',#{total},#{snapshot},#{couponId},COALESCE(#{deliveryMode},'SIMULATED'),#{pickupPoint},DATE_ADD(UTC_TIMESTAMP(6),INTERVAL"
+          + " VALUES(#{id},#{userId},#{storeId},#{quoteId},'PENDING','NOT_STARTED',#{total},#{snapshot},#{couponId},#{deliveryMode},#{pickupPoint},DATE_ADD(UTC_TIMESTAMP(6),INTERVAL"
           + " #{ttl} SECOND))")
   void order(Map<String, Object> values);
 

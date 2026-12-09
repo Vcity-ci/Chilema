@@ -82,6 +82,71 @@ class BusinessIntegrationTest {
   @Autowired DeliveryService delivery;
   @Autowired CatalogService catalog;
 
+  @Autowired AddressController addressBook;
+
+  @Test
+  void defaultAddressSwitchAndDeletionKeepQuotedHistory() {
+    long userId = newUser();
+    var user = new SecurityConfig.User(userId, "address", "测试", "CONSUMER", List.of(), false);
+    long original = n(addressBook.list(user).getFirst(), "id");
+    long work = n(addressBook.create(user,new Requests.CreateAddress("公司","小禾","二楼",false)),"id");
+    addressBook.update(user, work, new Requests.UpdateAddress("公司","小禾","三楼",true));
+    assertEquals(work,n(addressBook.list(user).getFirst(),"id"));
+    assertEquals("三楼",db.address(userId,work).get("detail"));
+    addressBook.update(user, work, new Requests.UpdateAddress("公司","小禾","三楼",false));
+    assertEquals(original,n(addressBook.list(user).getFirst(),"id"));
+    addressBook.update(user, work, new Requests.UpdateAddress("公司","小禾","三楼",true));
+    shop.change(userId,new Requests.CartChange(0,1011,1,"",false));
+    var quote = shop.quote(userId,new Requests.Quote(work,null));
+    var remaining = addressBook.delete(user,work);
+    assertTrue(bool(remaining.getFirst(),"isDefault"));
+    assertEquals(original,n(remaining.getFirst(),"id"));
+    assertEquals(work,n(db.lockQuote(userId,s(quote,"quoteId")),"address_id"));
+    assertEquals("ADDRESS_NOT_FOUND",assertThrows(ApiException.class,
+        () -> shop.quote(userId,new Requests.Quote(work,null))).code);
+    assertEquals("LAST_ADDRESS_REQUIRED",assertThrows(ApiException.class,
+        () -> addressBook.delete(user,original)).code);
+  }
+
+  @Test
+  void addressCapacityAndOwnershipAreEnforced() {
+    var owner = new SecurityConfig.User(newUser(),"owner","用户","CONSUMER",List.of(),false);
+    var other = new SecurityConfig.User(newUser(),"other","用户","CONSUMER",List.of(),false);
+    long foreign = n(addressBook.list(other).getFirst(),"id");
+    assertEquals("ADDRESS_NOT_FOUND",assertThrows(ApiException.class,
+        () -> addressBook.delete(owner,foreign)).code);
+    var input = new Requests.CreateAddress("家","小禾","楼下",false);
+    for (int i=1;i<20;i++) addressBook.create(owner,input);
+    assertEquals("ADDRESS_LIMIT",assertThrows(ApiException.class,
+        () -> addressBook.create(owner,input)).code);
+    assertEquals(1,addressBook.list(owner).stream().filter(a->bool(a,"isDefault")).count());
+  }
+
+  private long storeSales(long id) {
+    return n(catalog.stores().stream().filter(row -> n(row,"id")==id).findFirst().orElseThrow(),"monthlySales");
+  }
+
+  @SuppressWarnings("unchecked")
+  private long dishSales() {
+    var products = (List<Map<String,Object>>) catalog.menu(1L,"照烧鸡腿饭").get("products");
+    return n(products.getFirst(),"monthlySales");
+  }
+
+  @Test
+  void paidMonthlySalesCountOrdersAndQuantitiesAndExcludeRefunds() {
+    long user = newUser(), storeBefore = storeSales(1), dishBefore = dishSales();
+    shop.change(user,new Requests.CartChange(0,1011,2,"",false));
+    var quote = shop.quote(user,new Requests.Quote(n(db.addresses(user).getFirst(),"id"),null));
+    var order = orders.place(user,id(),new Requests.PlaceOrder(s(quote,"quoteId"),n(quote,"cartVersion")));
+    assertEquals(storeBefore,storeSales(1));
+    orders.pay(user,s(order,"id"),id());
+    assertEquals(storeBefore+1,storeSales(1));
+    assertEquals(dishBefore+2,dishSales());
+    orders.cancel(user,s(order,"id"),id());
+    assertEquals(storeBefore,storeSales(1));
+    assertEquals(dishBefore,dishSales());
+  }
+
   private AuthRequests.Registration registration(boolean merchant) {
     return new AuthRequests.Registration(
         "auth_" + id().replace("-", "").substring(0, 16),
@@ -429,7 +494,7 @@ class BusinessIntegrationTest {
     long store = db.merchantStoreIds(user).getFirst();
     var settings =
         new MerchantRequests.UpdateStore(
-            "注册验收店", "轻食", "注册与开店验证", true, 300, 200, 0, 0, 0, 25, "MERCHANT");
+            "注册验收店", "轻食", "注册与开店验证", true, 300, 200, 0, 0, 0, 25, "MERCHANT", null);
     try {
       assertFalse(bool(db.store(store), "is_open"));
       assertEquals("MERCHANT", s(db.store(store), "fulfillment_mode"));
@@ -912,7 +977,7 @@ class BusinessIntegrationTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  void riderHandoffsKeepOneOwnerAcrossModeChangesRetriesAndAgentCheckout() throws Exception {
+  void defaultRiderHandoffsKeepOneOwnerAcrossRetriesAndAgentCheckout() throws Exception {
     var registration = registration(true);
     long seller = accounts.register(registration, accounts.encode(registration.password()));
     long store = db.merchantStoreIds(seller).getFirst();
@@ -936,10 +1001,10 @@ class BusinessIntegrationTest {
     long sku = n(db.merchantCatalog(store).getFirst(), "sku_id");
     var settings =
         new MerchantRequests.UpdateStore(
-            "骑手验收店", "饮品", "取餐核对", true, 0, 0, 0, 0, 0, 20, "MERCHANT");
+            "骑手验收店", "饮品", "取餐核对", true, 0, 0, 0, 0, 0, 20, "MERCHANT", "tea");
     merchantCatalog.updateStore(seller, store, settings);
-    merchantCatalog.deliverySettings(
-        seller, store, "RIDER", "东门三号窗", n(db.store(store), "version"));
+    assertEquals("RIDER", db.store(store).get("delivery_mode"));
+    assertEquals("门店取餐柜台", db.store(store).get("pickup_point"));
     try {
       assertTrue(delivery.enroll(a, "test-password"));
       assertFalse(delivery.enroll(a, "test-password"));
@@ -956,14 +1021,14 @@ class BusinessIntegrationTest {
       String agent = s(agentOrder, "id");
       assertEquals("RIDER", agentOrder.get("deliveryMode"));
       var wallet = db.balance(buyer);
-      merchantCatalog.updateStore(
-          seller,
-          store,
-          new MerchantRequests.UpdateStore(
-              "骑手验收店", "饮品", "取餐核对", true, 0, 0, 0, 0, 0, 20, "SIMULATED"));
+      merchantCatalog.deliverySettings(
+          seller, store, "RIDER", "东门三号窗", n(db.store(store), "version"));
       for (String order : List.of(manual, agent)) {
         fulfillment.consume(map("eventId", id(), "type", "order.paid", "orderId", order));
         assertNull(db.orderById(order).get("next_run_at"));
+        assertEquals("NOT_STARTED", s(db.orderById(order), "fulfillment_state"));
+        assertNull(db.orderById(order).get("task_id"));
+        assertThrows(ApiException.class, () -> merchantCatalog.dispatchOrder(seller, store, order));
         merchantCatalog.acceptOrder(seller, store, order);
         merchantCatalog.prepareOrder(seller, store, order);
         merchantCatalog.dispatchOrder(seller, store, order);
@@ -971,12 +1036,27 @@ class BusinessIntegrationTest {
         fulfillment.advance(order);
         assertEquals("READY_FOR_PICKUP", s(db.orderById(order), "fulfillment_state"));
       }
+      assertEquals(2, merchantCatalog.orders(seller, store, "ACTIVE").size());
+      assertTrue(merchantCatalog.orders(seller, store, "PENDING_ACCEPT").isEmpty());
+      var paidAgain = orders.pay(buyer, manual, id());
+      assertEquals("OPEN", ((Map<?, ?>) paidAgain.get("deliverySummary")).get("status"));
       String first = s(db.orderById(manual), "task_id"), second = s(db.orderById(agent), "task_id");
       var lobby = (List<Map<String, Object>>) delivery.page(a, false, null).get("items");
       var listed = lobby.stream().filter(t -> first.equals(t.get("id"))).findFirst().orElseThrow();
+      var publicFields = Set.of("id", "shortId", "version", "status", "storeName", "storeImage",
+          "pickupPoint", "itemKinds", "totalQuantity", "deliveryFee", "etaMinutes",
+          "createdAt", "claimedAt", "pickedUpAt", "deliveredAt", "durationMinutes");
+      assertEquals(publicFields, listed.keySet());
+      assertEquals(first.substring(0, 8).toUpperCase(Locale.ROOT), listed.get("shortId"));
+      assertEquals("tea", listed.get("storeImage"));
+      assertEquals(1, n(listed, "totalQuantity"));
+      assertEquals(20, n(listed, "etaMinutes"));
+      assertEquals(0, n(listed, "deliveryFee"));
+      assertNull(listed.get("durationMinutes"));
+      assertTrue(n(delivery.profile(a), "openHallCount") >= 2);
       assertFalse(listed.containsKey("address"));
       assertFalse(listed.containsKey("items"));
-      assertEquals("东门三号窗", listed.get("pickupPoint"));
+      assertEquals("门店取餐柜台", listed.get("pickupPoint"));
 
       long winner;
       try (var pool = Executors.newFixedThreadPool(2)) {
@@ -1021,6 +1101,14 @@ class BusinessIntegrationTest {
       assertEquals(
           "大杯 · 半糖 · 少冰",
           ((List<Map<String, Object>>) active.get("items")).getFirst().get("skuName"));
+      assertEquals("tea", ((List<Map<String, Object>>) active.get("items")).getFirst().get("image"));
+      var assignedEvents = (List<Map<String, Object>>) active.get("events");
+      assertEquals(List.of("DISPATCH", "CLAIM", "RELEASE", "CLAIM"),
+          assignedEvents.stream().map(e -> s(e, "action")).toList());
+      assertEquals(Set.of("action", "fromStatus", "toStatus", "note", "at"),
+          assignedEvents.getLast().keySet());
+      assertEquals("ASSIGNED", assignedEvents.getLast().get("toStatus"));
+      assertNotNull(assignedEvents.getLast().get("at"));
       String pickupKey = id();
       var receipt = delivery.act(other, first, DeliveryService.Action.PICKUP, 4, null, pickupKey);
       assertEquals(
@@ -1031,15 +1119,26 @@ class BusinessIntegrationTest {
           json.canonical(receipt),
           json.canonical(orders.operation(other, "RIDER_PICKUP", pickupKey)));
       delivery.act(other, first, DeliveryService.Action.ISSUE, 5, "收件人稍后到", id());
+      assertEquals(true, ((Map<?, ?>) orders.get(buyer, manual).get("deliverySummary")).get("hasIssue"));
       assertThrows(
           ApiException.class,
           () -> delivery.act(other, first, DeliveryService.Action.DELIVER, 6, null, id()));
       assertThrows(
           ApiException.class, () -> delivery.resolve(winner, store, manual, first, 6, "已联系", id()));
       delivery.resolve(seller, store, manual, first, 6, "已联系", id());
+      var resolved = (Map<String, Object>) delivery.current(other).get("task");
+      var events = (List<Map<String, Object>>) resolved.get("events");
+      assertEquals("RESOLVE", events.getLast().get("action"));
+      assertEquals("已联系", events.getLast().get("note"));
       delivery.act(other, first, DeliveryService.Action.DELIVER, 7, null, id());
       assertNull(delivery.current(other).get("task"));
-      assertEquals("COMPLETED", s(orders.get(buyer, manual), "fulfillmentState"));
+      var delivered = orders.get(buyer, manual);
+      assertEquals("COMPLETED", s(delivered, "fulfillmentState"));
+      var history = ((List<Map<String, Object>>) delivered.get("history")).stream()
+          .map(event -> s(event, "state")).toList();
+      assertEquals(List.of("PENDING_PAYMENT","PAID","ACCEPTED","PREPARING","READY_FOR_PICKUP",
+          "RIDER_ASSIGNED","RIDER_RELEASED","RIDER_ASSIGNED","DELIVERING","DELIVERY_ISSUE",
+          "DELIVERY_RESOLVED","COMPLETED"), history);
       delivery.act(other, second, DeliveryService.Action.CLAIM, 1, null, id());
       delivery.act(other, second, DeliveryService.Action.PICKUP, 2, null, id());
       delivery.act(other, second, DeliveryService.Action.DELIVER, 3, null, id());
@@ -1048,6 +1147,31 @@ class BusinessIntegrationTest {
           ((Map<?, ?>) agentCards.view(buyer, s(card, "cardId")).get("order"))
               .get("fulfillmentState"));
       assertEquals(wallet, db.balance(buyer));
+      var completed = delivery.profile(other);
+      assertEquals(2, n(completed, "totalDeliveredCount"));
+      assertTrue(n(completed, "todayDeliveredCount") >= 1);
+      assertTrue(n(completed, "avgDeliveryMinutes") >= 0);
+      // Put one delivery on each side of the Shanghai date boundary in the disposable test DB.
+      var zone = java.time.ZoneId.of("Asia/Shanghai");
+      var midnight = java.time.LocalDate.now(zone).atStartOfDay(zone)
+          .withZoneSameInstant(java.time.ZoneOffset.UTC).toLocalDateTime();
+      String timing = "UPDATE delivery_tasks SET claimed_at=?,delivered_at=? WHERE id=?";
+      jdbc.update(timing, midnight.minusSeconds(1).minusMinutes(16), midnight.minusSeconds(1), first);
+      jdbc.update(timing, midnight.minusMinutes(12), midnight, second);
+      var stats = delivery.profile(other);
+      assertEquals(1, n(stats, "todayDeliveredCount"));
+      assertEquals(2, n(stats, "totalDeliveredCount"));
+      assertEquals(14, n(stats, "avgDeliveryMinutes"));
+      assertEquals(0, n(delivery.profile(winner), "totalDeliveredCount"));
+      var today = (List<Map<String, Object>>) delivery.page(other, true, null, "today").get("items");
+      assertEquals(1, today.size());
+      assertEquals(second, today.getFirst().get("id"));
+      assertEquals(12L, today.getFirst().get("durationMinutes"));
+      assertEquals(publicFields, today.getFirst().keySet());
+      assertEquals(List.of(), delivery.page(other, true, second, "today").get("items"));
+      var earlier = (List<Map<String, Object>>) delivery.page(other, true, second).get("items");
+      assertEquals(first, earlier.getFirst().get("id"));
+      assertEquals(16L, earlier.getFirst().get("durationMinutes"));
       assertEquals(
           8,
           jdbc.queryForObject(
@@ -1373,19 +1497,25 @@ class BusinessIntegrationTest {
   }
 
   @Test
-  void fulfillmentPortRejectsCancellationAfterAcceptance() {
-    long user = newUser();
+  void seededShopsWaitForTheirMerchantAndIgnoreEvenAnOverdueSimulatorTimer() {
+    assertEquals(List.of(1L, 3L), db.merchantStoreIds(n(db.userByName("merchant1"), "id")));
+    assertEquals(List.of(2L, 4L), db.merchantStoreIds(n(db.userByName("merchant2"), "id")));
+    long user = newUser(), merchant = n(db.userByName("merchant1"), "id");
     String oid = s(create(user, 3011), "id");
     orders.pay(user, oid, id());
-    fulfillment.accept(oid);
-    assertEquals(
-        "CANNOT_CANCEL",
-        assertThrows(ApiException.class, () -> orders.cancel(user, oid, id())).code);
-    fulfillment.prepare(oid);
-    fulfillment.collect(oid);
-    fulfillment.complete(oid);
-    fulfillment.complete(oid);
-    assertEquals("COMPLETED", orders.get(user, oid).get("fulfillmentState"));
+    fulfillment.consume(map("eventId", id(), "type", "order.paid", "orderId", oid));
+    assertNull(db.orderById(oid).get("next_run_at"));
+    jdbc.update("UPDATE orders SET next_run_at=UTC_TIMESTAMP(6) WHERE id=?", oid);
+    assertFalse(db.dueOrders().contains(oid));
+    fulfillment.advance(oid);
+    assertEquals("NOT_STARTED", orders.get(user, oid).get("fulfillmentState"));
+    assertThrows(ApiException.class, () -> fulfillment.accept(oid));
+    merchantCatalog.acceptOrder(merchant, 3, oid);
+    assertEquals("CANNOT_CANCEL", assertThrows(ApiException.class, () -> orders.cancel(user, oid, id())).code);
+    merchantCatalog.prepareOrder(merchant, 3, oid);
+    merchantCatalog.dispatchOrder(merchant, 3, oid);
+    assertThrows(ApiException.class, () -> fulfillment.complete(oid));
+    assertEquals("OPEN", db.orderById(oid).get("task_status"));
   }
 
   Map<String, Object> agentTask(long user) {

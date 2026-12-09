@@ -22,7 +22,18 @@ public class CatalogService {
   }
 
   public List<Map<String, Object>> stores() {
-    return db.stores().stream().map(this::storeView).toList();
+    var sales = salesById(db.storeSales(), "store_id");
+    return db.stores().stream().map(row -> {
+      var view = storeView(row);
+      view.put("monthlySales", sales.getOrDefault(n(row, "id"), 0L));
+      return view;
+    }).toList();
+  }
+
+  private Map<Long, Long> salesById(List<Map<String,Object>> rows, String key) {
+    var result = new HashMap<Long, Long>();
+    for (var row : rows) result.put(n(row, key), n(row, "sales"));
+    return result;
   }
 
   public Map<String, Object> storeView(Map<String, Object> row) {
@@ -39,6 +50,8 @@ public class CatalogService {
         s(row, "image"),
         "open",
         bool(row, "is_open"),
+        "autoAccept",
+        bool(row, "auto_accept"),
         "deliveryFee",
         n(row, "delivery_fee"),
         "packagingFee",
@@ -52,10 +65,10 @@ public class CatalogService {
         "etaMinutes",
         n(row, "eta_minutes"),
         "fulfillmentMode",
-        row.get("fulfillment_mode") == null ? "SIMULATED" : s(row, "fulfillment_mode"));
+        s(row, "fulfillment_mode"));
   }
 
-  private static final String MENU_CACHE_PREFIX = "chilema:menu:v3:";
+  private static final String MENU_CACHE_PREFIX = "chilema:menu:v4:";
 
   public void evictMenu(long storeId) {
     try {
@@ -97,6 +110,7 @@ public class CatalogService {
 
   private Map<String, Object> loadMenu(Long storeId, String search) {
     Map<Long, Map<String, Object>> products = new LinkedHashMap<>();
+    var sales = salesById(db.productSales(storeId), "product_id");
     for (var row : db.menu(storeId, search)) {
       long pid = n(row, "product_id");
       var product =
@@ -121,6 +135,7 @@ public class CatalogService {
                           .toList(),
                       "image",
                       s(row, "image"),
+                      "monthlySales", sales.getOrDefault(pid, 0L),
                       "specGroups",
                       ProductSpecifications.groups(json, row.get("spec_groups")),
                       "specVersion",

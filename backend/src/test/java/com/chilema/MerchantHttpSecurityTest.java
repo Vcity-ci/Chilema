@@ -49,6 +49,14 @@ class MerchantHttpSecurityTest {
     when(delivery.current(42)).thenReturn(map("task", null));
     mvc.perform(get(current).cookie(cookie)).andExpect(status().isOk());
     mvc.perform(get("/api/v1/merchant/stores").cookie(cookie)).andExpect(status().isForbidden());
+    var history = "/api/v1/rider/tasks/history";
+    mvc.perform(get(history).cookie(cookie).param("range", "today")).andExpect(status().isOk());
+    verify(delivery).page(42, true, null, "today");
+    mvc.perform(get(history).cookie(cookie).param("range", "other")).andExpect(status().isOk());
+    verify(delivery).page(42, true, null, "all");
+    mvc.perform(get("/api/v1/rider/tasks/available").cookie(cookie).param("range", "today"))
+        .andExpect(status().isOk());
+    verify(delivery).page(42, false, null, "all");
     var availability = "/api/v1/rider/me/availability";
     var body = "{\"acceptingTasks\":true}";
     mvc.perform(
@@ -76,7 +84,28 @@ class MerchantHttpSecurityTest {
     mvc.perform(
             get("/api/v1/merchant/stores").cookie(new Cookie("CHILEMA_SESSION", "buyer-session")))
         .andExpect(status().isForbidden());
+    mvc.perform(
+            get("/api/v1/merchant/stores/1/analytics")
+                .cookie(new Cookie("CHILEMA_SESSION", "buyer-session")))
+        .andExpect(status().isForbidden());
     verifyNoInteractions(merchant);
+  }
+
+  @Test
+  void merchantAnalyticsClampsDaysAndRequiresMerchantRole() throws Exception {
+    when(db.sessionUser(hash("merchant-session")))
+        .thenReturn(
+            map("id", 10, "username", "merchant1", "display_name", "店长", "role", "MERCHANT"));
+    when(db.merchantStoreIds(10)).thenReturn(List.of(1L));
+    when(merchant.analytics(10L, 1L, 30))
+        .thenReturn(map("days", 30, "dailyTrend", List.of(), "topProducts", List.of()));
+    mvc.perform(
+            get("/api/v1/merchant/stores/1/analytics")
+                .param("days", "99")
+                .cookie(new Cookie("CHILEMA_SESSION", "merchant-session")))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.days").value(30));
+    verify(merchant).analytics(10L, 1L, 30);
   }
 
   @Test
@@ -112,6 +141,11 @@ class MerchantHttpSecurityTest {
 
     when(merchant.createProduct(eq(10L), eq(1L), any()))
         .thenReturn(map("id", 1001L, "name", "黑椒鸡排饭", "storeId", 1L));
+    for (String image : List.of("teriyaki_chicken", "/images/food/dish.webp", "https://example.com/food.webp", "javascript:alert(1)")) {
+      mvc.perform(post("/api/v1/merchant/stores/1/products").cookie(cookie).with(csrf())
+              .contentType(MediaType.APPLICATION_JSON).content(createBody.replace("\"rice\"", "\"" + image + "\"")))
+          .andExpect(image.startsWith("javascript:") ? status().isBadRequest() : status().isCreated());
+    }
     mvc.perform(
             post("/api/v1/merchant/stores/1/products")
                 .cookie(cookie)
